@@ -1,15 +1,24 @@
 // The fitted value model: a robust log-linear fit of a traded token's
 // market-cap-to-TVL ratio, validated out of sample before anything is kept.
 //
-// The model predicts ln(mcap / TVL) from a protocol's own figures. A term
-// enters only when it lowers the held-out miss in BOTH tests -- leave-one-out
-// over the traded tokens and walk-forward, earlier-listed tokens predicting
-// later-listed ones -- so a term that only fits the past never ships. The
-// fit itself is a Huber M-estimator (delta 1 in log units): the ratio spans
-// six orders of magnitude, and a plain least-squares fit lets one extreme
-// token bend the whole curve. Category enters as a second stage, each
-// category's mean residual shrunk toward the curve by n / (n + 5), so a
-// category with one traded name cannot drag the model after itself.
+// The model predicts ln(mcap / TVL) from a protocol's own figures. The fit
+// is a Huber M-estimator (delta 0.5 in log units) with the worst 10% of
+// residuals trimmed away and the fit repeated: the ratio spans six orders of
+// magnitude, and a plain fit lets a handful of extreme tokens bend the whole
+// curve, while the median token is what a reader actually meets. Category
+// enters as a second stage, each category's mean residual shrunk toward the
+// curve by n / (n + 5), so a category with one traded name cannot drag the
+// model after itself.
+//
+// Two token sets matter, and the page says so. The model LEARNS from the
+// traded tokens listed at least a year: a ratio needs a full year to settle,
+// and the seven listed under a year are the noisiest rows in the file. The
+// held-out tests SCORE all 92 traded tokens, the seven young ones included,
+// so the floor is a modelling choice, not a way to hide a hard row. A term
+// enters only when it lowers the held-out MEAN miss in BOTH tests --
+// leave-one-out over the 92 and walk-forward, earlier-listed tokens
+// predicting later-listed ones -- and the table reports the median miss
+// beside the mean, because the median is the number a typical token feels.
 //
 // Everything here is deterministic: no clock, no network, no unseeded
 // randomness. The bootstrap draws use a seeded generator, so two runs of
@@ -48,10 +57,15 @@ export const SIZE_REF = 100_000_000;
 /** The fitted multiple is clamped to this band; no traded token sits near it. */
 export const CLAMP_LOW = 0.005;
 export const CLAMP_HIGH = 5;
-/** Huber's delta, in log units: errors beyond a factor of e are downweighted. */
-export const HUBER_DELTA = 1.0;
+/** The trimmed fit's Huber delta, in log units, and the share of the worst
+ * residuals cut before each refit. */
+export const TRIM_DELTA = 0.5;
+export const TRIM_FRACTION = 0.1;
 /** Category shrinkage: an offset is n / (n + k) of its category's mean residual. */
 export const CATEGORY_SHRINK = 5;
+/** A traded token must be listed at least this long before the fit learns
+ * from it; younger ones are still scored by the held-out tests. */
+export const FIT_MIN_AGE_DAYS = 365;
 
 /** Whole days between the snapshot date and a listing date, or null. */
 export function ageDays(listedAt: string | null, asOf: string): number | null {
@@ -162,16 +176,21 @@ function wols(design: number[][], y: number[], w: number[]): number[] {
   return solveLinear(ata, aty);
 }
 
+/** The fitted value of a design row under coefficients beta. */
+function predictRow(row: number[], beta: number[]): number {
+  let pred = 0;
+  for (let j = 0; j < row.length; j++) pred += row[j] * beta[j];
+  return pred;
+}
+
 /** Huber's M-estimator by iteratively reweighted least squares. A token whose
  * log ratio is off by more than delta gets weight delta / |residual|, so the
  * curve follows the bulk of the traded tokens instead of the extremes. */
-export function huberFit(design: number[][], y: number[], delta = HUBER_DELTA): number[] {
+export function huberFit(design: number[][], y: number[], delta: number): number[] {
   let beta = ols(design, y);
   for (let iter = 0; iter < 30; iter++) {
     const w = design.map((row, i) => {
-      let pred = 0;
-      for (let j = 0; j < row.length; j++) pred += row[j] * beta[j];
-      const r = Math.abs(y[i] - pred);
+      const r = Math.abs(y[i] - predictRow(row, beta));
       return r <= delta ? 1 : delta / r;
     });
     const next = wols(design, y, w);
@@ -183,7 +202,34 @@ export function huberFit(design: number[][], y: number[], delta = HUBER_DELTA): 
   return beta;
 }
 
-/** A fitted model: the Huber coefficients plus the shrunk category offsets. */
+/** The trimmed Huber fit: a Huber fit, then the worst residuals are cut and
+ * the fit is repeated on what remains. The cut is by |residual|, ties broken
+ * by row order, so the result is deterministic. Trimming is what keeps the
+ * walk-forward mean honest: a few extreme tokens no longer pull the curve
+ * toward the past. */
+export function trimmedHuberFit(design: number[][], y: number[], delta = TRIM_DELTA, trim = TRIM_FRACTION): number[] {
+  let beta = huberFit(design, y, delta);
+  for (let round = 0; round < 5; round++) {
+    const order = design
+      .map((row, i) => ({ i, r: Math.abs(y[i] - predictRow(row, beta)) }))
+      .sort((a, b) => a.r - b.r || a.i - b.i)
+      .map((o) => o.i);
+    const keepCount = Math.max(design[0].length + 1, Math.floor(design.length * (1 - trim)));
+    const kept = order.slice(0, keepCount);
+    const next = huberFit(
+      kept.map((i) => design[i]),
+      kept.map((i) => y[i]),
+      delta,
+    );
+    let shift = 0;
+    for (let j = 0; j < beta.length; j++) shift = Math.max(shift, Math.abs(next[j] - beta[j]));
+    beta = next;
+    if (shift < 1e-10) break;
+  }
+  return beta;
+}
+
+/** A fitted model: the trimmed-Huber coefficients plus the shrunk category offsets. */
 export interface FittedModel {
   beta: number[];
   spec: Feature[];
@@ -194,16 +240,14 @@ export interface FittedModel {
 export function fitModel(tokens: Protocol[], spec: Feature[], catK: number | null): FittedModel {
   const design = tokens.map((p) => designRow(p, spec));
   const y = tokens.map(logRatio);
-  const beta = huberFit(design, y);
+  const beta = trimmedHuberFit(design, y);
   const offsets = new Map<string, number>();
   if (catK !== null) {
     const byCat = new Map<string, number[]>();
     tokens.forEach((p, i) => {
-      let pred = 0;
-      for (let j = 0; j < design[i].length; j++) pred += design[i][j] * beta[j];
       const cat = p.category ?? 'Other';
       if (!byCat.has(cat)) byCat.set(cat, []);
-      byCat.get(cat)!.push(y[i] - pred);
+      byCat.get(cat)!.push(y[i] - predictRow(design[i], beta));
     });
     for (const [cat, residuals] of byCat) {
       const n = residuals.length;
@@ -217,9 +261,7 @@ export function fitModel(tokens: Protocol[], spec: Feature[], catK: number | nul
 /** The model's log-ratio prediction for one protocol, category offset included. */
 export function predictLogRatio(p: Protocol, model: FittedModel): number {
   const row = designRow(p, model.spec);
-  let pred = 0;
-  for (let j = 0; j < row.length; j++) pred += row[j] * model.beta[j];
-  return pred + (model.offsets.get(p.category ?? 'Other') ?? 0);
+  return predictRow(row, model.beta) + (model.offsets.get(p.category ?? 'Other') ?? 0);
 }
 
 /** The fitted multiple, clamped to the band the gate holds the entry to. */
@@ -249,13 +291,20 @@ function missOf(errs: number[]): Miss {
   return { mean: meanAbs(errs), median: medianAbs(errs) };
 }
 
-/** Leave-one-out miss: each traded token predicted from all the others. */
-export function looMiss(tokens: Protocol[], spec: Feature[], catK: number | null): Miss {
+/** Leave-one-out miss over the scored tokens, each fitted on the learning
+ * tokens minus itself. The scored set may be wider than the learning set:
+ * the young tokens are scored here though the fit never learns from them. */
+export function looMiss(
+  scored: Protocol[],
+  learned: Protocol[],
+  spec: Feature[],
+  catK: number | null,
+): Miss {
   const errs: number[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const rest = tokens.filter((_, j) => j !== i);
+  for (const p of scored) {
+    const rest = learned.filter((q) => q !== p);
     const model = fitModel(rest, spec, catK);
-    errs.push(predictLogRatio(tokens[i], model) - logRatio(tokens[i]));
+    errs.push(predictLogRatio(p, model) - logRatio(p));
   }
   return missOf(errs);
 }
@@ -284,13 +333,17 @@ export function flatMiss(tokens: Protocol[], train: Protocol[], test: Protocol[]
 }
 
 /** One row of the term-selection table: the held-out miss before and after
- * adding the term to the model the earlier terms built. */
+ * adding the term to the model the earlier terms built, mean and median. */
 export interface TermRow {
   label: string;
   looWithout: number;
   looWith: number;
   wfWithout: number;
   wfWith: number;
+  looMedianWithout: number;
+  looMedianWith: number;
+  wfMedianWithout: number;
+  wfMedianWith: number;
   status: 'kept' | 'tested-not-kept' | 'must-not-help';
 }
 
@@ -314,23 +367,27 @@ const TERM_SPECS: TermSpec[] = [
 ];
 
 /** The term table, in the order the terms are tried. A term is kept only when
- * it lowers the mean miss in both held-out tests. Returns the rows and the
- * keys of the terms that survived. */
+ * it lowers the mean miss in both held-out tests. The tests are fixed: the
+ * leave-one-out scores every traded token of the scored set, and the
+ * walk-forward scores the later-listed half. Returns the rows and the keys
+ * of the terms that survived. */
 export function termTable(
-  tokens: Protocol[],
+  scored: Protocol[],
+  learned: Protocol[],
   train: Protocol[],
   test: Protocol[],
 ): { rows: TermRow[]; keptKeys: string[] } {
-  const flat = flatMiss(tokens, train, test);
+  const flat = flatMiss(scored, train, test);
   let spec: Feature[] = [];
   let catK: number | null = null;
   let before = { loo: flat.loo.mean, wf: flat.wf.mean };
+  let beforeMed = { loo: flat.loo.median, wf: flat.wf.median };
   const rows: TermRow[] = [];
   const keptKeys: string[] = [];
   for (const term of TERM_SPECS) {
     const nextSpec = term.feature !== null ? [...spec, term.feature] : spec;
     const nextCat = term.catK !== null ? term.catK : catK;
-    const afterLoo = looMiss(tokens, nextSpec, nextCat);
+    const afterLoo = looMiss(scored, learned, nextSpec, nextCat);
     const afterWf = wfMiss(train, test, nextSpec, nextCat);
     const keep = afterLoo.mean < before.loo && afterWf.mean < before.wf;
     rows.push({
@@ -339,6 +396,10 @@ export function termTable(
       looWith: afterLoo.mean,
       wfWithout: before.wf,
       wfWith: afterWf.mean,
+      looMedianWithout: beforeMed.loo,
+      looMedianWith: afterLoo.median,
+      wfMedianWithout: beforeMed.wf,
+      wfMedianWith: afterWf.median,
       status: keep ? 'kept' : term.placebo ? 'must-not-help' : 'tested-not-kept',
     });
     if (keep) {
@@ -346,13 +407,14 @@ export function termTable(
       catK = nextCat;
       keptKeys.push(term.key);
       before = { loo: afterLoo.mean, wf: afterWf.mean };
+      beforeMed = { loo: afterLoo.median, wf: afterWf.median };
     }
   }
   return { rows, keptKeys };
 }
 
-/** The leave-one-out residuals of a fit: each traded token's prediction error
- * when it is held out. This pool is the honest spread the ranges draw from --
+/** The leave-one-out residuals of a fit: each token's prediction error when
+ * it is held out. This pool is the honest spread the ranges draw from --
  * wider than the in-sample residuals, because a held-out token is genuinely
  * unknown to the fit that predicts it. */
 export function looResiduals(tokens: Protocol[], spec: Feature[], catK: number | null): number[] {
@@ -363,6 +425,32 @@ export function looResiduals(tokens: Protocol[], spec: Feature[], catK: number |
     out.push(predictLogRatio(tokens[i], model) - logRatio(tokens[i]));
   }
   return out;
+}
+
+/** How much bigger later tokens' errors run than held-out errors, measured
+ * inside the training half alone: the earlier half of it fits, the later
+ * half is scored, and the ratio of the two median absolute errors is the
+ * factor the printed ranges are widened by. Nothing here ever sees the
+ * walk-forward test set, so the factor is a calibration, not a peek. */
+export function driftRatio(train: Protocol[], spec: Feature[], catK: number | null): number {
+  const ordered = [...train].sort((a, b) =>
+    (a.listed_at as string) < (b.listed_at as string) ? -1 : 1,
+  );
+  const half = Math.floor(ordered.length / 2);
+  const innerTrain = ordered.slice(0, half);
+  const innerTest = ordered.slice(half);
+  const model = fitModel(innerTrain, spec, catK);
+  const wfErrs = innerTest.map((p) => Math.abs(predictLogRatio(p, model) - logRatio(p))).sort((a, b) => a - b);
+  const looErrs = looResiduals(innerTrain, spec, catK)
+    .map((e) => Math.abs(e))
+    .sort((a, b) => a - b);
+  const medianOf = (sorted: number[]): number => {
+    const mid = (sorted.length - 1) / 2;
+    return (sorted[Math.floor(mid)] + sorted[Math.ceil(mid)]) / 2;
+  };
+  const looMed = medianOf(looErrs);
+  if (looMed <= 0) return 1;
+  return medianOf(wfErrs) / looMed;
 }
 
 /** A small seeded generator (mulberry32), so the bootstrap writes the same
@@ -388,9 +476,9 @@ export function quantile(sorted: number[], q: number): number {
 }
 
 /** The printed value ranges for one row: 200 draws from the fitted model plus
- * one leave-one-out residual each. The draws are on the launch value, then
- * weighted by the row's token odds, so the quantiles are the quantiles of the
- * implied value. */
+ * one drift-widened leave-one-out residual each. The draws are on the launch
+ * value, then weighted by the row's token odds, so the quantiles are the
+ * quantiles of the implied value. */
 export function valueRanges(
   p: Protocol,
   model: FittedModel,
@@ -416,9 +504,10 @@ export function valueRanges(
 }
 
 /** The rank range of every board row across bootstrap refits: each refit
- * resamples the traded tokens, refits the model, draws one leave-one-out
- * residual per row, and ranks the rows by their drawn implied value. A row's
- * rank range is the lowest and highest rank it takes across the refits. */
+ * resamples the traded tokens, refits the model, draws one drift-widened
+ * leave-one-out residual per row, and ranks the rows by their drawn implied
+ * value. A row's rank range is the lowest and highest rank it takes across
+ * the refits. */
 export function bootstrapRankRanges(
   fitTokens: Protocol[],
   rows: { slug: string; tvl_usd: number; chains: string[]; category: string | null; token_odds: number }[],

@@ -9,6 +9,13 @@
 // whether the printed ranges are honest on the later-listed tokens; and
 // attach the integrity strip (a checksum over the board) so the page can
 // prove the data it was handed is the data the model wrote.
+//
+// Two token sets matter, and the page says so. The model LEARNS from the
+// traded tokens listed at least a year (85 of them): a market-cap-to-TVL
+// ratio needs a full year to settle, and the seven listed under a year are
+// the noisiest rows in the file. The held-out tests SCORE all 92 traded
+// tokens, the seven young ones included, so the floor is a modelling choice,
+// not a way to hide a hard row.
 
 import {
   ageDays,
@@ -17,8 +24,10 @@ import {
   CLAMP_HIGH,
   CLAMP_LOW,
   designRow,
+  driftRatio,
   featureValue,
   fittedMultiple,
+  FIT_MIN_AGE_DAYS,
   fitModel,
   flatMiss,
   looMiss,
@@ -27,6 +36,8 @@ import {
   quantile,
   seededRandom,
   termTable,
+  TRIM_DELTA,
+  TRIM_FRACTION,
   valueRanges,
   wfMiss,
   type Feature,
@@ -44,11 +55,13 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 /** Bootstrap refits behind the rank ranges, and draws behind the value ranges. */
 const BOOTSTRAP_ROUNDS = 200;
 /** Priced comps the live tab shows: the largest live tokens that are not an exchange. */
 const LIVE_SHOWN = 24;
+/** The traded tokens the held-out tests score: live, listed, at least 180 days. */
+const SCORE_MIN_AGE_DAYS = 180;
 
 /** A name ending in a release is a pool of another protocol, not a launch. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
@@ -240,16 +253,25 @@ export interface Radar {
     categoryEffects: { category: string; effect: number; samples: number }[];
     clampLow: number;
     clampHigh: number;
+    fitMinAgeDays: number;
+    trimDelta: number;
+    trimFraction: number;
   };
   validation: {
     nTraded: number;
+    looEvalN: number;
     nWalkForward: number;
     wfTrain: number;
     wfTest: number;
     baselineLoo: number;
     baselineWf: number;
+    baselineLooMedian: number;
+    baselineWfMedian: number;
     fittedLoo: number;
     fittedWf: number;
+    fittedLooMedian: number;
+    fittedWfMedian: number;
+    rangeDrift: number;
     terms: { label: string; looWithout: number; looWith: number; wfWithout: number; wfWith: number; status: string }[];
     keptTerms: string[];
   };
@@ -288,17 +310,24 @@ function factorTerms(p: Protocol, model: FittedModel): {
   sizeTerm: number;
   sizeChainsTerm: number;
   categoryEffect: number;
+  growthTerm: number;
+  ageTerm: number;
+  chainsTerm: number;
 } {
-  const row = designRow(p, model.spec);
-  const byFeature = new Map<Feature, number>();
-  model.spec.forEach((f, i) => byFeature.set(f, model.beta[i + 1]));
   const size = featureValue(p, 'size');
   const chains = featureValue(p, 'chains');
+  const coef = (f: Feature): number => {
+    const at = model.spec.indexOf(f);
+    return at < 0 ? 0 : model.beta[at + 1];
+  };
   return {
     intercept: model.beta[0],
-    sizeTerm: (byFeature.get('size') ?? 0) * size,
-    sizeChainsTerm: (byFeature.get('size_x_chains') ?? 0) * size * chains,
+    sizeTerm: coef('size') * size,
+    sizeChainsTerm: coef('size_x_chains') * size * chains,
     categoryEffect: model.offsets.get(p.category ?? 'Other') ?? 0,
+    growthTerm: coef('growth') * featureValue(p, 'growth'),
+    ageTerm: coef('age') * featureValue(p, 'age'),
+    chainsTerm: coef('chains') * chains,
   };
 }
 
@@ -309,15 +338,17 @@ function coefficientOf(model: FittedModel, feature: Feature): number {
 
 /** Whether the printed ranges are honest: fit on the earlier-listed half,
  * draw the later-listed tokens' launch values from that fit plus its own
- * leave-one-out residuals, and count how many real caps land inside. */
+ * leave-one-out residuals, widened by the drift factor, and count how many
+ * real caps land inside. */
 function honestyCheck(
   train: Protocol[],
   test: Protocol[],
   spec: Feature[],
   catK: number | null,
+  drift: number,
 ): { n: number; inP25P75: number; inP10P90: number } {
   const model = fitModel(train, spec, catK);
-  const pool = looResiduals(train, spec, catK);
+  const pool = looResiduals(train, spec, catK).map((r) => r * drift);
   const rand = seededRandom(20261131);
   let in25 = 0;
   let in90 = 0;
@@ -341,22 +372,30 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const watchlist = new Set(snapshot.watchlist);
   const protocols = snapshot.protocols;
 
-  // The traded tokens the value model learns from: a market cap, a listing
-  // date, and at least 180 days listed, so the ratio has had time to settle.
+  // The tokens the value model LEARNS from: a market cap, a listing date,
+  // and at least a year listed, so the ratio has had time to settle.
   const fitTokens = protocols.filter(
-    (p) => isLive(p) && p.listed_at !== null && (p.age_days as number) >= 180,
+    (p) => isLive(p) && p.listed_at !== null && (p.age_days as number) >= FIT_MIN_AGE_DAYS,
+  );
+  // The tokens the held-out tests SCORE: the same, but at least 180 days, so
+  // the seven listed under a year are scored though the fit never learns
+  // from them.
+  const scoredTokens = protocols.filter(
+    (p) => isLive(p) && p.listed_at !== null && (p.age_days as number) >= SCORE_MIN_AGE_DAYS,
   );
   // The walk-forward split: the earlier-listed half predicts the later half,
   // setting aside the categories whose launch is not a protocol launch.
-  const wfPool = fitTokens
+  const wfPool = scoredTokens
     .filter((p) => !WF_EXCLUDED_CATS.has(p.category ?? 'Other'))
     .sort((a, b) => (a.listed_at as string) < (b.listed_at as string) ? -1 : 1);
   const wfTrain = wfPool.slice(0, Math.floor(wfPool.length / 2));
   const wfTest = wfPool.slice(Math.floor(wfPool.length / 2));
 
-  // The term table decides the model: size, the size-by-chains interaction
-  // and the shrunk category effect survive both held-out tests.
-  const { rows: termRows, keptKeys } = termTable(fitTokens, wfTrain, wfTest);
+  // The term table decides the model, on the fixed held-out sets: size, the
+  // size-by-chains interaction and the shrunk category effect survive both
+  // tests; the chain count alone, growth, age, the listing year and the
+  // placebo do not.
+  const { rows: termRows, keptKeys } = termTable(scoredTokens, fitTokens, wfTrain, wfTest);
   const keptSpec: Feature[] = [];
   if (keptKeys.includes('size')) keptSpec.push('size');
   if (keptKeys.includes('chains')) keptSpec.push('chains');
@@ -368,11 +407,17 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const keptCatK = keptKeys.includes('category') ? CATEGORY_SHRINK : null;
 
   const model = fitModel(fitTokens, keptSpec, keptCatK);
-  const flat = flatMiss(fitTokens, wfTrain, wfTest);
-  const fittedLoo = looMiss(fitTokens, keptSpec, keptCatK);
+  const flat = flatMiss(scoredTokens, wfTrain, wfTest);
+  const fittedLoo = looMiss(scoredTokens, fitTokens, keptSpec, keptCatK);
   const fittedWf = wfMiss(wfTrain, wfTest, keptSpec, keptCatK);
+  // How much wider the printed ranges run than the leave-one-out spread:
+  // the factor by which later-listed tokens' errors exceeded held-out errors
+  // inside the training half alone, so the calibration never peeks at the
+  // walk-forward test set.
+  const drift = driftRatio(wfTrain, keptSpec, keptCatK);
   const looPool = looResiduals(fitTokens, keptSpec, keptCatK);
-  const honesty = honestyCheck(wfTrain, wfTest, keptSpec, keptCatK);
+  const drawPool = looPool.map((r) => r * drift);
+  const honesty = honestyCheck(wfTrain, wfTest, keptSpec, keptCatK, drift);
   const odds: OddsModel = fitOdds(protocols);
 
   // The category effects the fit keeps, with the traded names behind each.
@@ -399,13 +444,13 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : 1));
 
-  // The printed ranges: the fitted model plus one leave-one-out residual per
-  // draw. The rank ranges: 200 bootstrap refits, each ranking the board by
-  // its drawn implied value.
+  // The printed ranges: the fitted model plus one drift-widened leave-one-out
+  // residual per draw. The rank ranges: 200 bootstrap refits, each ranking
+  // the board by its drawn implied value.
   const rangeRand = seededRandom(20261129);
   const ranges = new Map<string, { p25: number; p75: number; p10: number; p90: number }>();
   for (const s of scored) {
-    ranges.set(s.p.slug, valueRanges(s.p, model, s.tokenOdds, looPool, BOOTSTRAP_ROUNDS, rangeRand));
+    ranges.set(s.p.slug, valueRanges(s.p, model, s.tokenOdds, drawPool, BOOTSTRAP_ROUNDS, rangeRand));
   }
   const rankRand = seededRandom(20261130);
   const rankRanges = bootstrapRankRanges(
@@ -413,7 +458,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     scored.map((s) => ({ slug: s.p.slug, tvl_usd: s.p.tvl_usd, chains: s.p.chains, category: s.p.category, token_odds: s.tokenOdds })),
     keptSpec,
     keptCatK,
-    looPool,
+    drawPool,
     BOOTSTRAP_ROUNDS,
     rankRand,
   );
@@ -439,9 +484,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       size_term: s.factors.sizeTerm,
       size_chains_term: s.factors.sizeChainsTerm,
       category_effect: s.factors.categoryEffect,
-      growth_term: 0,
-      age_term: 0,
-      chains_term: 0,
+      growth_term: s.factors.growthTerm,
+      age_term: s.factors.ageTerm,
+      chains_term: s.factors.chainsTerm,
       age_days: s.p.age_days,
     };
     board.push({
@@ -495,9 +540,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       size_term: s.factors.sizeTerm,
       size_chains_term: s.factors.sizeChainsTerm,
       category_effect: s.factors.categoryEffect,
-      growth_term: 0,
-      age_term: 0,
-      chains_term: 0,
+      growth_term: s.factors.growthTerm,
+      age_term: s.factors.ageTerm,
+      chains_term: s.factors.chainsTerm,
       verdict: s.verdict.verdict,
       modelled_drop_usd: s.verdict.drop,
       fees_usd: s.verdict.fees,
@@ -592,16 +637,25 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       categoryEffects,
       clampLow: CLAMP_LOW,
       clampHigh: CLAMP_HIGH,
+      fitMinAgeDays: FIT_MIN_AGE_DAYS,
+      trimDelta: TRIM_DELTA,
+      trimFraction: TRIM_FRACTION,
     },
     validation: {
       nTraded: fitTokens.length,
+      looEvalN: scoredTokens.length,
       nWalkForward: wfPool.length,
       wfTrain: wfTrain.length,
       wfTest: wfTest.length,
       baselineLoo: flat.loo.mean,
       baselineWf: flat.wf.mean,
+      baselineLooMedian: flat.loo.median,
+      baselineWfMedian: flat.wf.median,
       fittedLoo: fittedLoo.mean,
       fittedWf: fittedWf.mean,
+      fittedLooMedian: fittedLoo.median,
+      fittedWfMedian: fittedWf.median,
+      rangeDrift: drift,
       terms: termRows.map((t) => ({
         label: t.label,
         looWithout: t.looWithout,

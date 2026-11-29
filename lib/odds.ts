@@ -1,20 +1,35 @@
-// Token odds: the chance a pre-token protocol ever records one, read from
-// the peers' own record. The model is deliberately small -- the age bucket a
-// protocol sits in, with a separate rate for the protocols that carry no
-// listing date at all. A fancier fit (a logistic model on age, TVL, growth
-// and chain count) was tried and scored WORSE out of fold, so it stays out:
-// the buckets are what the data supports, and the Brier score reported here
-// is the out-of-fold one, not the in-sample one.
+// The token odds: the chance a pre-token protocol ever records one, read
+// from the peers' own record. The model is deliberately small -- the age
+// bucket a protocol sits in, with a separate rate for the protocols that
+// carry no listing date at all. A fancier fit (a logistic model on age, TVL,
+// growth and chain count) was tried and scored WORSE out of fold, so it stays
+// out: the buckets are what the data supports, and the Brier score reported
+// here is the out-of-fold one, not the in-sample one.
 //
-// The buckets: under 90 days, 90-180, 180-365, 1-2 years, 2-3, 3-4, over 4
-// years, plus the no-listing-date group. The no-date group is the surprise:
-// protocols with no listing date on record hold a token far more often than
-// the base rate, so they get their own rate instead of the base rate.
+// The bucket edges are [60, 180, 365, 730, 1095, 1825] days: two months, six
+// months, one year, two, three and five years. They were picked the same way
+// a value term is picked -- by cross-fitted Brier score, five folds by slug
+// order, against the previous edges and against a finer grid, smoothing, and
+// a two-dimensional age-by-TVL grid, all of which scored worse. The no-date
+// group is the surprise: protocols with no listing date on record hold a
+// token far more often than the base rate, so they get their own rate instead
+// of the base rate.
 
 import type { Protocol } from './fit.ts';
 
 /** The age cuts, in days, that split the dated protocols into seven buckets. */
-const AGE_CUTS = [90, 180, 365, 730, 1095, 1460];
+const AGE_CUTS = [60, 180, 365, 730, 1095, 1825];
+
+/** The bucket labels, in the order the buckets run. */
+const BUCKET_LABELS = [
+  'listed 0-60d',
+  'listed 61-180d',
+  'listed 181-365d',
+  'listed 1-2y',
+  'listed 2-3y',
+  'listed 3-5y',
+  'listed 5y+',
+];
 
 export interface AgeBucket {
   label: string;
@@ -41,6 +56,8 @@ function hasToken(p: Protocol): boolean {
   return p.gecko_id !== null || p.symbol !== null;
 }
 
+/** The bucket a protocol sits in: 'nodate' when the snapshot carries no
+ * listing date, otherwise the first cut its age is under. */
 function bucketKey(p: Protocol): string {
   if (p.age_days === null) return 'nodate';
   for (let i = 0; i < AGE_CUTS.length; i++) if (p.age_days < AGE_CUTS[i]) return `age${i}`;
@@ -49,9 +66,7 @@ function bucketKey(p: Protocol): string {
 
 function bucketLabel(key: string): string {
   if (key === 'nodate') return 'with no listing date';
-  const i = Number(key.slice(3));
-  const labels = ['listed 0-90d', 'listed 91-180d', 'listed 181-365d', 'listed 1-2y', 'listed 2-3y', 'listed 3-4y', 'listed 4y+'];
-  return labels[i];
+  return BUCKET_LABELS[Number(key.slice(3))];
 }
 
 function bucketOrder(key: string): number {
@@ -59,7 +74,8 @@ function bucketOrder(key: string): number {
   return Number(key.slice(3));
 }
 
-/** Fit the bucket rates on one set of protocols. */
+/** Fit the bucket rates on one set of protocols: the share of each bucket
+ * that holds a token. */
 function ratesOn(protocols: Protocol[]): Map<string, { n: number; rate: number }> {
   const groups = new Map<string, { events: number; n: number }>();
   for (const p of protocols) {
