@@ -255,7 +255,7 @@
       + '<div class="kpi"><span>Watchlist ranked</span><b>' + DATA.watchlist_size + ' / ' + DATA.watchlist_size + '</b></div>'
       + '</div>'
       + '<table class="terms"><caption>Value if a token launches — typical miss, ' + v.nTraded + ' traded tokens</caption><thead><tr><th scope="col">Term, added in order</th><th scope="col">Leave-one-out, before</th><th scope="col">Leave-one-out, after</th><th scope="col">Walk-forward, before</th><th scope="col">Walk-forward, after</th><th scope="col">Kept?</th></tr></thead><tbody>' + termRows + '</tbody></table>'
-      + '<p class="sub">Reading it: 7-day growth, age and the placebo (name length) were tested and not kept — they did not lower the miss in both tests. The size curve and the chain count were kept. The category effect was tested and not kept: it helps leave-one-out and hurts walk-forward.</p>'
+      + '<p class="sub">Reading it: the chain count on its own, 7-day growth, age, the listing year and the placebo (name length) were tested and not kept -- they did not lower the miss in both tests. The size curve, its bend with the chain count, and the shrunk category effect were kept.</p>'
       + '</section>';
   }
   function ledgerHtml() {
@@ -371,19 +371,20 @@
     var oddsEvents = o.ageBuckets.reduce(function (s, b) { return s + Math.round(b.rate * b.n); }, 0);
     var oddsMethod = o.variant === 'age' ? 'the age-bucket rate' : o.variant === 'age-tvl' ? 'the age-bucket rate, adjusted by TVL' : o.variant === 'age-tvl-growth' ? 'the age-bucket rate, adjusted by TVL and 7-day growth' : 'the base rate';
     var formula = 'ln(market cap / TVL) = ' + f.intercept.toFixed(3)
-      + (f.sizeSlope !== 0 ? ' + (' + f.sizeSlope.toFixed(3) + ') x ln(TVL)' : '')
+      + (f.sizeSlope !== 0 ? ' + (' + f.sizeSlope.toFixed(3) + ') x ln(TVL / $100M)' : '')
+      + (f.sizeChainsCoef !== 0 ? ' + (' + f.sizeChainsCoef.toFixed(3) + ') x ln(TVL / $100M) x ln(chains)' : '')
       + (f.growthCoef !== 0 ? ' + (' + f.growthCoef.toFixed(3) + ') x growth' : '')
       + (f.ageCoef !== 0 ? ' + (' + f.ageCoef.toFixed(3) + ') x ln(age)' : '')
       + (f.chainsCoef !== 0 ? ' + (' + f.chainsCoef.toFixed(3) + ') x ln(chains)' : '')
-      + '; multiple = exp(that), clamped to [' + f.clampLow + ', ' + f.clampHigh + ']';
+      + '; multiple = exp(that), clamped to [' + f.clampLow + ', ' + f.clampHigh + '], plus a category offset';
     return '<section class="panel model"><h2>How the value is fitted</h2>'
-      + '<p>The multiple is not a guess and not the category median. It is a log-linear fit on the ' + v.nTraded + ' traded tokens the snapshot carries: the log of the market-cap-to-TVL ratio against the log of TVL, the seven-day growth, the age, the chain count and the category. A term enters the model only when it lowers the held-out miss in <b>both</b> tests — leave-one-out and walk-forward — so the fitted model is the one the peers could not beat.</p>'
+      + '<p>The multiple is not a guess and not the category median. It is a robust log-linear fit on the ' + v.nTraded + ' traded tokens the snapshot carries: the log of the market-cap-to-TVL ratio against the log of TVL, the way that curve bends with the chain count, and the category -- each category\\u2019s mean residual shrunk toward the curve so a category with one traded name cannot drag the model after itself. A term enters the model only when it lowers the held-out miss in <b>both</b> tests -- leave-one-out and walk-forward -- so the fitted model is the one the peers could not beat.</p>'
       + '<div class="formula">' + esc(formula) + '</div>'
-      + '<p>Out of sample, the fitted model misses by ×' + v.fittedWf.toFixed(2) + ' walk-forward and ×' + v.fittedLoo.toFixed(2) + ' leave-one-out; the flat median multiple misses by ×' + v.baselineWf.toFixed(2) + ' and ×' + v.baselineLoo.toFixed(2) + '. That is the whole gain: a factor of about ' + (v.baselineWf / v.fittedWf).toFixed(2) + ' tighter than a flat multiple. The ranges come from ' + DATA.bootstrapRounds + ' bootstrap refits: each refit predicts the cap, one of its own residuals is added, and the printed P25–P75 and P10–P90 are the quantiles of those draws. ' + Math.round(DATA.honesty.inP25P75 * 100) + '% of later-listed tokens\u2019 real caps fall inside the printed P25–P75 and ' + Math.round(DATA.honesty.inP10P90 * 100) + '% inside P10–P90 (' + DATA.honesty.n + ' tokens, fit on the earlier half).</p>'
+      + '<p>Out of sample, the fitted model misses by ×' + v.fittedWf.toFixed(2) + ' walk-forward and ×' + v.fittedLoo.toFixed(2) + ' leave-one-out; the flat median multiple misses by ×' + v.baselineWf.toFixed(2) + ' and ×' + v.baselineLoo.toFixed(2) + '. That is the whole gain: a factor of about ' + (v.baselineWf / v.fittedWf).toFixed(2) + ' tighter than a flat multiple. The value ranges come from the fitted model plus one leave-one-out residual per draw: each draw is the model\\u2019s prediction with a held-out token\\u2019s own error added, so the spread is the honest spread of a token the fit never saw. The rank range comes from ' + DATA.bootstrapRounds + ' bootstrap refits: each refit resamples the traded tokens, refits, and ranks the board again. ' + Math.round(DATA.honesty.inP25P75 * 100) + '% of later-listed tokens\\u2019 real caps fall inside the printed P25–P75 and ' + Math.round(DATA.honesty.inP10P90 * 100) + '% inside P10–P90 (' + DATA.honesty.n + ' tokens, fit on the earlier half).</p>'
       + '<table class="terms"><caption>Term selection — typical miss, ' + v.nTraded + ' traded tokens</caption><thead><tr><th scope="col">Term, added in order</th><th scope="col">Leave-one-out, before</th><th scope="col">Leave-one-out, after</th><th scope="col">Walk-forward, before</th><th scope="col">Walk-forward, after</th><th scope="col">Kept?</th></tr></thead><tbody>' + termRows + '</tbody></table>'
-      + (catRows ? '<table class="mults"><caption>Category effects the fit estimates (tested, not kept — shown for the record)</caption><thead><tr><th scope="col">Category</th><th scope="col">Effect on ln(multiple)</th><th scope="col">Traded names</th></tr></thead><tbody>' + catRows + '</tbody></table>' : '')
+      + (catRows ? '<table class="mults"><caption>Category effects the fit keeps (shrunk toward the curve)</caption><thead><tr><th scope="col">Category</th><th scope="col">Effect on ln(multiple)</th><th scope="col">Traded names</th></tr></thead><tbody>' + catRows + '</tbody></table>' : '')
       + '<h3>Token odds</h3><p>The odds that a pre-token protocol ever records one come from the peers\u2019 record: by age bucket (' + oddsMethod + '), ' + oddsN + ' protocols, ' + oddsEvents + ' of them recorded a token. The Brier score is ' + o.modelBrier.toFixed(3) + ' against ' + o.baseBrier.toFixed(3) + ' for the base rate — lower is better, and the base rate is the score of predicting the same probability for every protocol.</p>'
-      + '<table class="mults"><caption>Token odds by age: the share of peers that recorded a token</caption><thead><tr><th scope="col">Age bucket</th><th scope="col">Rate</th><th scope="col">Peers</th></tr></thead><tbody>' + bucketRows + '</tbody></table>'
+      + '<table class="mults"><caption>Token odds by age and listing record: the share of peers that recorded a token</caption><thead><tr><th scope="col">Age bucket</th><th scope="col">Rate</th><th scope="col">Peers</th></tr></thead><tbody>' + bucketRows + '</tbody></table>'
       + '<h3>Farm verdicts</h3><p>A verdict is dollars per hour, not a feeling. The modelled drop is the implied value times the drop share times the deposit\u2019s share of the protocol\u2019s TVL, minus the plan\u2019s fees, over the plan\u2019s hours. FARM means the net beats the same money in a T-bill at 4% a year and clears $25 an hour; MARGINAL means the net is positive but below one of those bars; SKIP means the net is negative. The scenario above changes the deposit, the drop share and the horizon, and every verdict recomputes.</p>'
       + '</section>';
   }
@@ -412,7 +413,8 @@
     var verdictClass = v.verdict === 'FARM' ? 'farm' : v.verdict === 'MARGINAL' ? 'marginal' : 'skip';
     var factorRows = [
       { term: 'intercept', value: row.intercept },
-      { term: 'size · ln(TVL)', value: row.size_term },
+      { term: 'size · ln(TVL / $100M)', value: row.size_term },
+      { term: 'size × chains', value: row.size_chains_term },
       { term: 'category', value: row.category_effect },
       { term: 'growth', value: row.growth_term },
       { term: 'age', value: row.age_term },
